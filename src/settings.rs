@@ -889,18 +889,31 @@ pub fn static_range_count() -> i32 {
     read().current_static_range_count
 }
 
+/// Settings are global, so tests that touch them take turns: hold this guard, which
+/// also resets every setting.
+#[cfg(test)]
+pub(crate) fn test_lock() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    reset();
+    g
+}
+
+#[cfg(test)]
+pub(crate) fn set_client_login_for_test(id: i32, key: &str) {
+    let mut s = write();
+    s.client_id = id;
+    s.client_key = key.to_string();
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
     use std::sync::Mutex;
 
-    // settings are global, so tests that touch them take turns
-    static LOCK: Mutex<()> = Mutex::new(());
-
     fn fresh() -> std::sync::MutexGuard<'static, ()> {
-        let g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        reset();
-        g
+        test_lock()
     }
 
     #[test]

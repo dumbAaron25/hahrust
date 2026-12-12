@@ -7,9 +7,13 @@
 //! version 3 of the License, or (at your option) any later version. See `LICENSE`.
 
 pub mod cache;
+pub mod client;
+pub mod download;
+pub mod http;
 pub mod out;
 pub mod server;
 pub mod settings;
+pub mod stats;
 pub mod tools;
 
 use std::sync::OnceLock;
@@ -34,5 +38,54 @@ pub fn die_with_error(error: &str) {
             out::flush_logs();
             std::process::exit(-1);
         }
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod test_util {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::thread::JoinHandle;
+
+    /// Answers one HTTP request on 127.0.0.1 with `response` and returns the request.
+    pub fn serve_once(response: Vec<u8>) -> (String, JoinHandle<String>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!(
+            "http://127.0.0.1:{}/file",
+            listener.local_addr().unwrap().port()
+        );
+        let h = std::thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 4096];
+            let n = s.read(&mut buf).unwrap_or(0);
+            let _ = s.write_all(&response);
+            String::from_utf8_lossy(&buf[..n]).into_owned()
+        });
+        (url, h)
+    }
+
+    /// Answers one request per entry of `responses`, in order, and returns the requests.
+    pub fn serve_seq(responses: Vec<Vec<u8>>) -> (String, JoinHandle<Vec<String>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+        let h = std::thread::spawn(move || {
+            let mut reqs = vec![];
+            for response in responses {
+                let (mut s, _) = listener.accept().unwrap();
+                let mut buf = [0u8; 4096];
+                let n = s.read(&mut buf).unwrap_or(0);
+                let _ = s.write_all(&response);
+                reqs.push(String::from_utf8_lossy(&buf[..n]).into_owned());
+            }
+            reqs
+        });
+        (base, h)
+    }
+
+    pub fn ok_response(body: &[u8]) -> Vec<u8> {
+        let mut r =
+            format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", body.len()).into_bytes();
+        r.extend_from_slice(body);
+        r
     }
 }

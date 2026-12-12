@@ -1,5 +1,6 @@
 use clap::Parser;
 
+use hath::client::Client;
 use hath::out;
 use hath::settings::{self, InputQueryHandlerCli};
 
@@ -53,6 +54,15 @@ async fn main() {
         std::process::exit(0);
     }
 
-    out::warning("The server handler, cache and HTTP server are not ported yet; exiting.");
-    out::flush_logs();
+    hath::stats::reset_stats();
+    hath::stats::set_program_status("Logging in to main server...");
+
+    match Client::new() {
+        Ok(client) => client.run().await,
+        Err(e) => {
+            out::error(&format!("Failed to initialize the client: {e}"));
+            out::flush_logs();
+            std::process::exit(-1);
+        }
+    }
 }
