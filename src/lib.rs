@@ -8,6 +8,7 @@
 
 pub mod cache;
 pub mod out;
+pub mod server;
 pub mod settings;
 pub mod tools;
 
