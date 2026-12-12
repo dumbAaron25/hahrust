@@ -83,6 +83,8 @@ pub struct Client {
     /// Reset to 0 on resume, as in Java.
     thread_skip_counter: AtomicI64,
     downloader_running: AtomicBool,
+    /// Shown by the graphical client when the client dies.
+    shutdown_error: Mutex<Option<String>>,
     wake: Notify,
 }
 
@@ -102,6 +104,7 @@ impl Client {
             suspended_until: AtomicI64::new(0),
             thread_skip_counter: AtomicI64::new(1),
             downloader_running: AtomicBool::new(false),
+            shutdown_error: Mutex::new(None),
             wake: Notify::new(),
         }))
     }
@@ -142,11 +145,15 @@ impl Client {
     /// Port of `dieWithError`: logs, then shuts down in the background.
     pub fn die_with_error(&self, error: &str) {
         out::error(&format!("Critical Error: {error}"));
-        self.die_quietly();
+        self.die_quietly(error);
     }
 
     /// `dieWithError` once the error is already logged (by [`crate::die_with_error`]).
-    fn die_quietly(&self) {
+    fn die_quietly(&self, error: &str) {
+        self.shutdown_error
+            .lock()
+            .unwrap()
+            .get_or_insert_with(|| error.to_string());
         stats::set_program_status("Died");
         let me = self.arc();
         tokio::spawn(async move { me.shutdown().await });
@@ -158,10 +165,10 @@ impl Client {
         // a fatal error anywhere ends in a clean shutdown
         let weak = self.me.clone();
         let handle = tokio::runtime::Handle::current();
-        crate::set_fatal_handler(move |_| {
+        crate::set_fatal_handler(move |error| {
             if let Some(c) = weak.upgrade() {
                 let _guard = handle.enter();
-                c.die_quietly();
+                c.die_quietly(error);
             }
         });
 
@@ -254,9 +261,11 @@ impl Client {
         self.report_shutdown.store(true, Ordering::SeqCst);
 
         if settings::is_warn_new_client() {
-            out::warning(
-                "A new client version is available. Please download it from http://hentaiathome.net/ at your convenience.",
-            );
+            let warning = "A new client version is available. Please download it from http://hentaiathome.net/ at your convenience.";
+            out::warning(warning);
+            if let Some(gui) = settings::active_gui() {
+                gui.notify_warning("New Version Available", warning);
+            }
         }
 
         if cache.cache_count() < 1 {
@@ -482,6 +491,11 @@ impl Client {
             if let Some(c) = self.cache.get() {
                 let c = Arc::clone(c);
                 let _ = tokio::task::spawn_blocking(move || c.terminate_cache()).await;
+            }
+
+            let error = self.shutdown_error.lock().unwrap().clone();
+            if let (Some(error), Some(gui)) = (error, settings::active_gui()) {
+                let _ = tokio::task::spawn_blocking(move || gui.notify_error(&error)).await;
             }
 
             out::disable_logging();

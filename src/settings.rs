@@ -7,7 +7,7 @@ use std::collections::HashSet;
 use std::io;
 use std::net::{IpAddr, ToSocketAddrs};
 use std::path::{Path, PathBuf};
-use std::sync::{LazyLock, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::sync::{Arc, LazyLock, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::{out, tools};
@@ -54,6 +54,44 @@ impl InputQueryHandler for InputQueryHandlerCli {
             Ok(_) => Some(s.trim_end_matches(['\r', '\n']).to_string()),
         }
     }
+}
+
+/// Port of `HathGUI`: lets the client show the graphical client's message boxes.
+pub trait HathGui: Send + Sync {
+    fn notify_warning(&self, title: &str, text: &str);
+    /// May block until the message is dismissed; the client exits right after.
+    fn notify_error(&self, reason: &str);
+}
+
+static ACTIVE_GUI: RwLock<Option<Arc<dyn HathGui>>> = RwLock::new(None);
+static INPUT_QUERY_HANDLER: RwLock<Option<Arc<dyn InputQueryHandler + Send + Sync>>> =
+    RwLock::new(None);
+
+/// `Settings.setActiveGUI`.
+pub fn set_active_gui(gui: Arc<dyn HathGui>) {
+    *ACTIVE_GUI.write().unwrap_or_else(|e| e.into_inner()) = Some(gui);
+}
+
+/// `Settings.getActiveGUI`: the graphical client, if one is running.
+pub fn active_gui() -> Option<Arc<dyn HathGui>> {
+    ACTIVE_GUI.read().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+/// Sets the handler that asks for the client ID and key when the server rejects them
+/// (the Java client passed its handler to `HentaiAtHomeClient`). Defaults to stdin.
+pub fn set_input_query_handler(iqh: Arc<dyn InputQueryHandler + Send + Sync>) {
+    *INPUT_QUERY_HANDLER
+        .write()
+        .unwrap_or_else(|e| e.into_inner()) = Some(iqh);
+}
+
+/// The handler set with [`set_input_query_handler`], or [`InputQueryHandlerCli`].
+pub fn input_query_handler() -> Arc<dyn InputQueryHandler + Send + Sync> {
+    INPUT_QUERY_HANDLER
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+        .unwrap_or_else(|| Arc::new(InputQueryHandlerCli))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

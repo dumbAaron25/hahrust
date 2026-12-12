@@ -1,4 +1,4 @@
-use crate::settings::{self, InputQueryHandlerCli};
+use crate::settings;
 
 /// 通信模块需要的全局状态，对应 Java 版中 `Settings`、`Stats` 和
 /// `HentaiAtHomeClient` 里被 `ServerHandler` 用到的部分。
@@ -59,6 +59,7 @@ impl ServerContext for GlobalSettings {
         settings::client_port()
     }
     fn prompt_for_id_and_key(&self) -> Result<(), String> {
-        settings::prompt_for_id_and_key(&InputQueryHandlerCli).map_err(|e| e.to_string())
+        settings::prompt_for_id_and_key(&*settings::input_query_handler())
+            .map_err(|e| e.to_string())
     }
 }

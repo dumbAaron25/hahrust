@@ -1,24 +1,37 @@
 # hahrust
 
-A Rust port of the command-line Hentai@Home client, from the Java client 1.6.6 (build 181)
+A Rust port of the Hentai@Home client, from the Java client 1.6.6 (build 181)
 in [dumbAaron25/hah](https://github.com/dumbAaron25/hah). GPLv3, like the original.
 
 ## Status
 
-| Java class | Rust module | State |
+| Java package / class | Rust | State |
 | --- | --- | --- |
-| `Settings`, `InputQueryHandler(CLI)` | `settings` | ported |
-| `Out`, `OutListener` | `out` | ported; also a `tracing` layer |
-| `Tools` | `tools` | ported |
-| everything else (server handler, cache, HTTP server, downloaders, stats) | | not yet |
-
-The binary currently parses settings, creates its directories, starts the logs, loads or asks
-for the client login, and then exits.
+| `hath.base` `Settings`, `Out`, `Tools`, `Stats` | `settings`, `out`, `tools`, `stats` | ported |
+| `hath.base` `ServerHandler`, `ServerResponse`, `CakeSphere` | `server` | ported |
+| `hath.base` `CacheHandler`, `HVFile`, `CachePruner`, ... | `cache` | ported |
+| `hath.base` `HTTPServer`, `HTTPSession`, `HTTPResponse`, ... | `http` | ported |
+| `hath.base` `FileDownloader`, `GalleryDownloader`, ... | `download` | ported |
+| `hath.base` `HentaiAtHomeClient`, `ClientAPI` | `client`, `startup` | ported |
+| `hath.gui` (Swing window, tray icon) | `hath-gui` binary (`src/bin/hath-gui`) | ported, feature `gui` / `tray` |
 
 ## Build
 
+Command-line client:
+
     cargo build --release
     ./target/release/hath --port=4444 --cache-dir=/srv/hath/cache
+
+Graphical client (egui window with the stats, the bytes-sent graph, the log, and the
+Program / Suspend menus; `tray` adds a system tray icon, and `--silentstart` then starts
+hidden in the tray):
+
+    cargo build --release --features gui      # or --features tray
+    ./target/release/hath-gui
+
+The `tray` feature uses the D-Bus StatusNotifierItem backend on Linux, so it needs no GTK;
+on Windows and macOS it uses the native tray. Without either feature nothing GUI-related is
+compiled into the command-line binary.
 
 Settings are passed as `--name=value` (or `--flag` for `true`), with the same names as the
 Java client; `-` and `_` are interchangeable.

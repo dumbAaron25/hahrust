@@ -25,37 +25,9 @@ async fn main() {
     let cli = Cli::parse();
     out::init();
 
-    settings::parse_args(&cli.settings);
-
-    if settings::initialize_directories().is_err() {
-        out::error(
-            "Could not create program directories. Check file access permissions and free disk space.",
-        );
-        std::process::exit(-1);
+    if let Err(code) = hath::startup::prepare(&cli.settings, &InputQueryHandlerCli) {
+        std::process::exit(code);
     }
-
-    out::start_loggers();
-    out::info(&format!(
-        "Hentai@Home {} (Build {}) starting up\n",
-        settings::CLIENT_VERSION,
-        settings::CLIENT_BUILD
-    ));
-    out::info("Copyright (c) 2008-2026, E-Hentai.org - all rights reserved.");
-    out::info(
-        "This software comes with ABSOLUTELY NO WARRANTY. This is free software, and you are welcome to modify and redistribute it under the GPL v3 license.\n",
-    );
-
-    settings::load_client_login_from_file();
-
-    if !settings::login_credentials_are_syntax_valid()
-        && settings::prompt_for_id_and_key(&InputQueryHandlerCli).is_err()
-    {
-        out::flush_logs();
-        std::process::exit(0);
-    }
-
-    hath::stats::reset_stats();
-    hath::stats::set_program_status("Logging in to main server...");
 
     match Client::new() {
         Ok(client) => client.run().await,

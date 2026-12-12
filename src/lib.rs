@@ -1,4 +1,5 @@
-//! Rust port of the Hentai@Home client (command-line part).
+//! Rust port of the Hentai@Home client. The graphical client is the `hath-gui` binary
+//! (feature `gui`).
 //!
 //! Ported from the Java client 1.6.6 (build 181). Copyright 2008-2026 E-Hentai.org.
 //!
@@ -13,6 +14,7 @@ pub mod http;
 pub mod out;
 pub mod server;
 pub mod settings;
+pub mod startup;
 pub mod stats;
 pub mod tools;
 
