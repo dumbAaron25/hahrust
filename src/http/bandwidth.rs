@@ -1,31 +1,27 @@
 //! Port of `HTTPBandwidthMonitor`: keeps outgoing (or downloaded) bytes under the
-//! throttle by splitting each second into 50 ticks.
+//! throttle.
+//!
+//! The Java class splits each second into 50 ticks and makes callers poll, holding its
+//! lock while they wait, so every connection queues behind the one that is waiting.
+//! This version paces instead: each caller books the next free slot of time on a
+//! virtual clock under a short lock, then sleeps until that slot without holding it.
+//! Callers are still served in order, and the rate is read from the settings on every
+//! call, so a new `throttle_bytes` from the server takes effect at once.
 
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
-
-use tokio::sync::Mutex;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 use crate::settings;
 
-const TIME_RESOLUTION: i64 = 50;
-const WINDOW_LENGTH: i64 = 5;
-
-struct Ticks {
-    bytes: [i64; TIME_RESOLUTION as usize],
-    seconds: [i64; TIME_RESOLUTION as usize],
-}
+/// How far the clock may lag behind now, which allows a short burst after an idle
+/// period: at most this much time's worth of bytes go out at once.
+const MAX_BURST: Duration = Duration::from_millis(100);
 
 pub struct BandwidthMonitor {
-    millis_per_tick: i64,
-    bytes_per_tick: i64,
-    ticks: Mutex<Ticks>,
-}
-
-fn now_millis() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as i64)
-        .unwrap_or(0)
+    /// A fixed rate in bytes per second; `None` follows `throttle_bytes`.
+    fixed_rate: Option<i64>,
+    /// When the bytes booked so far have all been sent, at the current rate.
+    next_free: Mutex<Option<Instant>>,
 }
 
 impl Default for BandwidthMonitor {
@@ -35,72 +31,47 @@ impl Default for BandwidthMonitor {
 }
 
 impl BandwidthMonitor {
-    /// A monitor for the current `throttle_bytes` setting.
+    /// A monitor that follows the `throttle_bytes` setting.
     pub fn new() -> Self {
-        Self::with_rate(settings::throttle_bytes_per_sec() as i64)
+        BandwidthMonitor {
+            fixed_rate: None,
+            next_free: Mutex::new(None),
+        }
     }
 
     pub fn with_rate(bytes_per_sec: i64) -> Self {
         BandwidthMonitor {
-            // integer division, as in Java
-            bytes_per_tick: bytes_per_sec / TIME_RESOLUTION,
-            millis_per_tick: 1000 / TIME_RESOLUTION,
-            ticks: Mutex::new(Ticks {
-                bytes: [0; TIME_RESOLUTION as usize],
-                seconds: [0; TIME_RESOLUTION as usize],
-            }),
+            fixed_rate: Some(bytes_per_sec),
+            next_free: Mutex::new(None),
         }
     }
 
-    /// Waits until `bytecount` more bytes may be sent, then books them.
-    ///
-    /// Like the Java `synchronized` method, the lock is held while waiting, so callers
-    /// are served one at a time.
+    fn rate(&self) -> i64 {
+        self.fixed_rate
+            .unwrap_or_else(|| settings::throttle_bytes_per_sec() as i64)
+    }
+
+    /// Books `bytecount` bytes and returns when they may be sent, or `None` to send now.
+    fn reserve(&self, bytecount: usize, now: Instant) -> Option<Instant> {
+        let rate = self.rate();
+        if rate <= 0 {
+            // no throttle set (the server always sends one)
+            return None;
+        }
+        let cost = Duration::from_secs_f64(bytecount as f64 / rate as f64);
+        let earliest = now.checked_sub(MAX_BURST).unwrap_or(now);
+
+        let mut next_free = self.next_free.lock().unwrap_or_else(|e| e.into_inner());
+        let slot = next_free.map_or(earliest, |t| t.max(earliest));
+        *next_free = Some(slot + cost);
+        (slot > now).then_some(slot)
+    }
+
+    /// Waits until `bytecount` more bytes may be sent, then returns. Waiters are served
+    /// in the order they call, and none of them holds a lock while waiting.
     pub async fn wait_for_quota(&self, bytecount: usize) {
-        let mut t = self.ticks.lock().await;
-        let bpt = self.bytes_per_tick as f64;
-
-        loop {
-            let now = now_millis();
-            let current_second = now / 1000;
-            let current_tick = (now - current_second * 1000) / self.millis_per_tick;
-            let (mut this_tick, mut last_window, mut last_second) = (0i64, 0i64, 0i64);
-
-            for counter in (current_tick - TIME_RESOLUTION + 1)..=current_tick {
-                let (index, valid_second) = if counter < 0 {
-                    (TIME_RESOLUTION + counter, current_second - 1)
-                } else {
-                    (counter, current_second)
-                };
-                let index = index as usize;
-
-                if t.seconds[index] == valid_second {
-                    if counter == current_tick {
-                        this_tick += t.bytes[index];
-                    } else {
-                        if counter >= current_tick - WINDOW_LENGTH {
-                            last_window += t.bytes[index];
-                        }
-                        last_second += t.bytes[index];
-                    }
-                }
-            }
-
-            if this_tick as f64 > bpt * 1.1
-                || last_window as f64 > bpt * WINDOW_LENGTH as f64 * 1.05
-                || last_second > self.bytes_per_tick * TIME_RESOLUTION
-            {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-                continue;
-            }
-
-            let ct = current_tick as usize;
-            if t.seconds[ct] != current_second {
-                t.seconds[ct] = current_second;
-                t.bytes[ct] = 0;
-            }
-            t.bytes[ct] += bytecount as i64;
-            return;
+        if let Some(at) = self.reserve(bytecount, Instant::now()) {
+            tokio::time::sleep_until(at.into()).await;
         }
     }
 }
@@ -123,5 +94,56 @@ mod tests {
         let el = start.elapsed();
         assert!(el >= Duration::from_millis(300), "{el:?}");
         assert!(el <= Duration::from_millis(1500), "{el:?}");
+    }
+
+    #[test]
+    fn books_slots_in_order_without_waiting_for_each_other() {
+        // 10 KB/s: each 1000-byte booking takes 100 ms of the clock
+        let bwm = BandwidthMonitor::with_rate(10_000);
+        let now = Instant::now() + Duration::from_secs(1);
+        // the burst allowance (100 ms) goes out at once, plus the booking that starts now
+        assert_eq!(bwm.reserve(1000, now), None);
+        assert_eq!(bwm.reserve(1000, now), None);
+        assert_eq!(
+            bwm.reserve(1000, now),
+            Some(now + Duration::from_millis(100))
+        );
+        assert_eq!(
+            bwm.reserve(1000, now),
+            Some(now + Duration::from_millis(200))
+        );
+        // after a long idle period only the burst allowance carries over
+        let later = now + Duration::from_secs(10);
+        assert_eq!(bwm.reserve(1000, later), None);
+        assert_eq!(bwm.reserve(1000, later), None);
+        assert_eq!(
+            bwm.reserve(1000, later),
+            Some(later + Duration::from_millis(100))
+        );
+        // no throttle means no waiting
+        assert_eq!(BandwidthMonitor::with_rate(0).reserve(1 << 20, now), None);
+    }
+
+    #[tokio::test]
+    async fn concurrent_senders_share_the_rate() {
+        // two senders of 25 KB each at 100 KB/s: about 0.4 s in total, not 0.5 s each
+        let bwm = std::sync::Arc::new(BandwidthMonitor::with_rate(100_000));
+        let start = Instant::now();
+        let tasks: Vec<_> = (0..2)
+            .map(|_| {
+                let b = std::sync::Arc::clone(&bwm);
+                tokio::spawn(async move {
+                    for _ in 0..25 {
+                        b.wait_for_quota(1000).await;
+                    }
+                })
+            })
+            .collect();
+        for t in tasks {
+            t.await.unwrap();
+        }
+        let el = start.elapsed();
+        assert!(el >= Duration::from_millis(300), "{el:?}");
+        assert!(el <= Duration::from_millis(1000), "{el:?}");
     }
 }

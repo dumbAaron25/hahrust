@@ -24,6 +24,11 @@ static CACHE_COUNT: AtomicI64 = AtomicI64::new(0);
 static CACHE_SIZE: AtomicI64 = AtomicI64::new(0);
 static OPEN_CONNECTIONS: AtomicI32 = AtomicI32::new(0);
 static BYTES_SENT_HISTORY: Mutex<Option<Vec<i64>>> = Mutex::new(None);
+/// Whether the history above is kept, readable without taking its lock.
+static HISTORY_TRACKED: AtomicBool = AtomicBool::new(false);
+/// Bytes sent in the current history slot (`history[0]`), counted without a lock on
+/// every write and folded into the history when it shifts.
+static BYTES_SENT_CURRENT: AtomicI64 = AtomicI64::new(0);
 
 fn now_millis() -> i64 {
     SystemTime::now()
@@ -35,6 +40,8 @@ fn now_millis() -> i64 {
 /// Starts keeping the per-10-second history of bytes sent (the GUI graph).
 pub fn track_bytes_sent_history() {
     *BYTES_SENT_HISTORY.lock().unwrap() = Some(vec![0; HISTORY_LEN]);
+    BYTES_SENT_CURRENT.store(0, Ordering::Relaxed);
+    HISTORY_TRACKED.store(true, Ordering::SeqCst);
 }
 
 pub fn set_program_status(status: &str) {
@@ -62,6 +69,7 @@ pub fn reset_stats() {
 /// Run every 10 seconds.
 pub fn shift_bytes_sent_history() {
     if let Some(h) = BYTES_SENT_HISTORY.lock().unwrap().as_mut() {
+        h[0] = BYTES_SENT_CURRENT.swap(0, Ordering::Relaxed);
         h.rotate_right(1);
         h[0] = 0;
     }
@@ -71,6 +79,7 @@ pub fn reset_bytes_sent_history() {
     if let Some(h) = BYTES_SENT_HISTORY.lock().unwrap().as_mut() {
         h.fill(0);
     }
+    BYTES_SENT_CURRENT.store(0, Ordering::Relaxed);
 }
 
 pub fn program_started() {
@@ -103,11 +112,13 @@ pub fn file_rcvd() {
 
 pub fn bytes_sent(b: usize) {
     // as in Java, nothing is counted unless the history is tracked
-    let mut history = BYTES_SENT_HISTORY.lock().unwrap();
-    let Some(h) = history.as_mut() else { return };
+    // called for every write of every connection, so only atomics here
+    if !HISTORY_TRACKED.load(Ordering::Relaxed) {
+        return;
+    }
     if CLIENT_RUNNING.load(Ordering::Relaxed) {
         BYTES_SENT.fetch_add(b as i64, Ordering::Relaxed);
-        h[0] += b as i64;
+        BYTES_SENT_CURRENT.fetch_add(b as i64, Ordering::Relaxed);
     }
 }
 
@@ -166,7 +177,9 @@ pub fn bytes_rcvd_total() -> i64 {
 }
 
 pub fn bytes_sent_history() -> Option<Vec<i64>> {
-    BYTES_SENT_HISTORY.lock().unwrap().clone()
+    let mut h = BYTES_SENT_HISTORY.lock().unwrap().clone()?;
+    h[0] = BYTES_SENT_CURRENT.load(Ordering::Relaxed);
+    Some(h)
 }
 
 pub fn bytes_sent_per_sec() -> i64 {

@@ -191,10 +191,8 @@ impl FileDownloader {
         let client = http_client(self.timeout, self.allow_proxy).map_err(|e| e.to_string())?;
         let mut resp = tokio::time::timeout_at(
             deadline.into(),
-            client
-                .get(&self.source)
-                .header(reqwest::header::CONNECTION, "Close")
-                .send(),
+            // no "Connection: close": the shared client keeps the connection for reuse
+            client.get(&self.source).send(),
         )
         .await
         .map_err(|_| "Download timed out".to_string())?

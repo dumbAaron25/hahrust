@@ -355,7 +355,7 @@ async fn stream_into<H: HttpHost>(
     Ok(tools::binary_to_hex(&digest.finalize()))
 }
 
-fn check_finalize<H: HttpHost>(shared: &Shared<H>) {
+fn check_finalize<H: HttpHost>(shared: &Arc<Shared<H>>) {
     if !shared.stream_complete.load(Ordering::SeqCst)
         || !shared.proxy_complete.load(Ordering::SeqCst)
     {
@@ -366,6 +366,20 @@ fn check_finalize<H: HttpHost>(shared: &Shared<H>) {
         return;
     }
 
+    // importing renames the file into the cache, or copies all of it when the temp
+    // directory is on another filesystem: keep that off the async workers
+    match tokio::runtime::Handle::try_current() {
+        Ok(rt) => {
+            let shared = Arc::clone(shared);
+            rt.spawn_blocking(move || finalize(&shared));
+        }
+        Err(_) => finalize(shared),
+    }
+}
+
+/// Imports the downloaded file into the cache if it is complete and intact, and removes
+/// the temporary file. Blocking file I/O.
+fn finalize<H: HttpHost>(shared: &Shared<H>) {
     let fileid = &shared.fileid;
     let len = std::fs::metadata(&shared.temp_path)
         .map(|m| m.len())

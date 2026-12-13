@@ -11,10 +11,15 @@ use tokio::io::{AsyncReadExt, BufReader};
 use super::HttpHost;
 use crate::cache::HVFile;
 use crate::download::{FileDownloader, ProxyFileDownloader, random_u64};
-use crate::settings::{self, CONTENT_TYPE_DEFAULT, MAX_KEY_TIME_DRIFT, TCP_PACKET_SIZE};
+use crate::settings::{self, CONTENT_TYPE_DEFAULT, MAX_KEY_TIME_DRIFT};
 use crate::{out, stats, tools};
 
-const RANDOM_LENGTH: usize = 8192;
+/// How much of the body is written at a time: one full-size TLS record, so each write
+/// is one record and one system call instead of one per 1460-byte packet.
+pub const SEND_CHUNK: usize = 16 * 1024;
+
+/// Size of the random block speed test data is cut from; must exceed `SEND_CHUNK`.
+const RANDOM_LENGTH: usize = 64 * 1024;
 
 /// Where the body of a response comes from.
 pub enum Processor<H: HttpHost> {
@@ -93,14 +98,14 @@ impl<H: HttpHost> Processor<H> {
         }
     }
 
-    /// Writes the next packet into `buf` (at most `TCP_PACKET_SIZE` bytes) and returns
-    /// its length.
-    pub async fn next_chunk(&mut self, buf: &mut [u8; TCP_PACKET_SIZE]) -> std::io::Result<usize> {
+    /// Writes the next part of the body into `buf` (at most `buf.len()` bytes) and
+    /// returns its length.
+    pub async fn next_chunk(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
         match self {
             Processor::Text {
                 bytes, writeoff, ..
             } => {
-                let n = (bytes.len() - *writeoff).min(TCP_PACKET_SIZE);
+                let n = (bytes.len() - *writeoff).min(buf.len());
                 buf[..n].copy_from_slice(&bytes[*writeoff..*writeoff + n]);
                 *writeoff += n;
                 Ok(n)
@@ -112,7 +117,7 @@ impl<H: HttpHost> Processor<H> {
                 writeoff,
                 random,
             } => {
-                let n = (*size - *writeoff).min(TCP_PACKET_SIZE);
+                let n = (*size - *writeoff).min(buf.len()).min(RANDOM_LENGTH);
                 let start = (random_u64() as usize) % (RANDOM_LENGTH - n).max(1);
                 buf[..n].copy_from_slice(&random[start..start + n]);
                 *writeoff += n;
@@ -171,8 +176,8 @@ impl<H: HttpHost> FileProcessor<H> {
         }
     }
 
-    async fn next_chunk(&mut self, buf: &mut [u8; TCP_PACKET_SIZE]) -> std::io::Result<usize> {
-        let n = (self.content_length() - self.readoff).min(TCP_PACKET_SIZE);
+    async fn next_chunk(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = (self.content_length() - self.readoff).min(buf.len());
         let f = self
             .file
             .as_mut()
@@ -204,7 +209,14 @@ impl<H: HttpHost> Drop for FileProcessor<H> {
                 out::warning(&format!(
                     "Checked integrity of file {fileid}, found mismatching digest={hash}; corrupt file will be deleted from the cache"
                 ));
-                self.host.delete_file_from_cache(&self.hv);
+                // deleting is file I/O; run it on the blocking pool when there is a runtime
+                let (host, hv) = (Arc::clone(&self.host), self.hv.clone());
+                match tokio::runtime::Handle::try_current() {
+                    Ok(rt) => {
+                        rt.spawn_blocking(move || host.delete_file_from_cache(&hv));
+                    }
+                    Err(_) => host.delete_file_from_cache(&hv),
+                }
             }
         }
     }
@@ -239,7 +251,9 @@ fn java_split(s: &str, sep: char) -> Vec<&str> {
 
 fn strip_absolute_uri(uri: &str) -> String {
     // ^http://[^/]+/  (case insensitive) -> /
-    if uri.len() >= 7 && uri[..7].eq_ignore_ascii_case("http://") {
+    // compare bytes: the request line may hold non-ASCII characters, and slicing the
+    // string at byte 7 would panic inside one of them
+    if uri.len() >= 7 && uri.as_bytes()[..7].eq_ignore_ascii_case(b"http://") {
         let rest = &uri[7..];
         if let Some(i) = rest.find('/')
             && i > 0
@@ -368,14 +382,22 @@ impl<H: HttpHost> HttpResponse<H> {
         }
 
         let path = host.cache_file_path(&hv);
-        let on_disk = std::fs::metadata(&path)
+        let on_disk = tokio::fs::metadata(&path)
+            .await
             .map(|m| m.is_file() && m.len() == hv.size() as u64)
             .unwrap_or(false);
 
         if on_disk {
+            // marking may touch the file's mtime, so keep it off the async worker
+            let marked = {
+                let (host, hv) = (Arc::clone(host), hv.clone());
+                tokio::task::spawn_blocking(move || host.mark_recently_accessed(&hv))
+                    .await
+                    .unwrap_or(false)
+            };
             // if the file has not been read for some time and verification is not on
             // cooldown, check the hash while sending it, which is cheap
-            let verify = host.mark_recently_accessed(&hv)
+            let verify = marked
                 && !settings::is_disable_file_verification()
                 && !host.is_file_verification_on_cooldown();
             // initialize() sets the status
@@ -638,6 +660,9 @@ mod tests {
             "/robots.txt"
         );
         assert_eq!(strip_absolute_uri("/x"), "/x");
+        // a multi-byte character across byte 7 must not panic
+        assert_eq!(strip_absolute_uri("abcdef\u{e9}x"), "abcdef\u{e9}x");
+        assert_eq!(strip_absolute_uri("http:/\u{e9}/a"), "http:/\u{e9}/a");
         assert!(is_xres("org") && is_xres("780") && !is_xres("org1") && !is_xres(""));
     }
 }
