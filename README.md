@@ -36,6 +36,11 @@ compiled into the command-line binary.
 Settings are passed as `--name=value` (or `--flag` for `true`), with the same names as the
 Java client; `-` and `_` are interchangeable.
 
+One setting is new: `--gallery_download_threads=N` (1 to 32, default 4) sets how many files
+of a gallery the gallery downloader fetches at the same time. The Java client fetches one at
+a time, which is what `--gallery_download_threads=1` does. The download bandwidth limit
+(unless `--disable_download_bwm`) applies to all of them together.
+
 ## Conventions for porting the rest
 
 - Settings are global: call `hath::settings::client_id()`, `server_time()`, `rpc_server_host()`
