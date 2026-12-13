@@ -158,6 +158,7 @@ struct State {
     server_time_delta: i64,
     max_allowed_file_size: i32,
     max_filename_length: i32,
+    gallery_download_threads: i32,
 
     disklimit_bytes: i64,
     diskremaining_bytes: i64,
@@ -209,6 +210,7 @@ impl Default for State {
             server_time_delta: 0,
             max_allowed_file_size: 1_073_741_824,
             max_filename_length: 125,
+            gallery_download_threads: DEFAULT_GALLERY_DOWNLOAD_THREADS,
             disklimit_bytes: 0,
             diskremaining_bytes: 0,
             file_system_blocksize: 4096,
@@ -539,6 +541,15 @@ fn apply_setting(setting: &str, value: &str) -> Result<Outcome, ()> {
             "max_connections" => s.override_conns = int(value)?,
             "max_allowed_filesize" => s.max_allowed_file_size = int(value)?,
             "max_filename_length" => s.max_filename_length = int(value)?,
+            // not in the Java client, which downloads gallery files one at a time
+            "gallery_download_threads" => {
+                let n: i32 = int(value)?;
+                let clamped = n.clamp(1, MAX_GALLERY_DOWNLOAD_THREADS);
+                if clamped != n {
+                    warnings.push(format!("gallery_download_threads must be between 1 and {MAX_GALLERY_DOWNLOAD_THREADS}; using {clamped}."));
+                }
+                s.gallery_download_threads = clamped;
+            }
             "static_ranges" => {
                 // since build 174 these are only sent on startup, for the startup cache pruning
                 let ranges: HashSet<String> = value
@@ -687,6 +698,17 @@ pub fn file_system_block_size() -> i64 {
 
 pub fn max_filename_length() -> i32 {
     read().max_filename_length
+}
+
+/// Default for `--gallery_download_threads`.
+pub const DEFAULT_GALLERY_DOWNLOAD_THREADS: i32 = 4;
+/// Upper limit for `--gallery_download_threads`.
+pub const MAX_GALLERY_DOWNLOAD_THREADS: i32 = 32;
+
+/// How many files of a gallery the gallery downloader fetches at the same time
+/// (`--gallery_download_threads`, 1 to 32, default 4; 1 is the Java client's behaviour).
+pub fn gallery_download_threads() -> usize {
+    read().gallery_download_threads.max(1) as usize
 }
 
 /// Current time in seconds, corrected to the server's clock.
@@ -973,6 +995,23 @@ mod tests {
         assert!(!update_setting("no_such_setting", "1"));
         assert!(!update_setting("throttle_bytes", "abc"));
         assert!(update_setting("silentstart", "true"));
+    }
+
+    #[test]
+    fn gallery_download_threads_setting() {
+        let _g = fresh();
+        assert_eq!(gallery_download_threads(), 4);
+        parse_args(&["--gallery-download-threads=8"]);
+        assert_eq!(gallery_download_threads(), 8);
+        assert!(update_setting("gallery_download_threads", "1"));
+        assert_eq!(gallery_download_threads(), 1);
+        // out of range values are clamped, garbage is refused
+        assert!(update_setting("gallery_download_threads", "0"));
+        assert_eq!(gallery_download_threads(), 1);
+        assert!(update_setting("gallery_download_threads", "1000"));
+        assert_eq!(gallery_download_threads(), 32);
+        assert!(!update_setting("gallery_download_threads", "many"));
+        assert_eq!(gallery_download_threads(), 32);
     }
 
     #[test]

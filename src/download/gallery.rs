@@ -1,9 +1,13 @@
 //! Port of `GalleryDownloader`: downloads the galleries the user queued on the site
-//! into the download directory, one at a time, until the queue is empty.
+//! into the download directory, one gallery at a time, until the queue is empty. Unlike
+//! the Java client, which fetches one file at a time, the files of a gallery are fetched
+//! `--gallery_download_threads` at a time.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
+
+use tokio::task::{JoinError, JoinSet};
 
 use super::FileDownloader;
 use crate::cache::FileValidator;
@@ -59,7 +63,6 @@ struct Meta {
 
 pub struct GalleryDownloader<H: GalleryHost> {
     host: Arc<H>,
-    validator: FileValidator,
     limiter: Option<Arc<BandwidthMonitor>>,
     meta: Meta,
     pending: bool,
@@ -115,7 +118,6 @@ impl<H: GalleryHost> GalleryDownloader<H> {
     pub fn with_download_dir(host: Arc<H>, download_dir: PathBuf) -> Self {
         GalleryDownloader {
             host,
-            validator: FileValidator::new(),
             limiter: (!settings::is_disable_download_bwm())
                 .then(|| Arc::new(BandwidthMonitor::new())),
             meta: Meta::default(),
@@ -150,42 +152,7 @@ impl<H: GalleryHost> GalleryDownloader<H> {
                 if success || galleryretry >= 10 || total_failed >= filecount * 2 {
                     break;
                 }
-                let mut successful = 0;
-
-                for i in 0..self.meta.files.len() {
-                    if self.host.is_shutting_down() {
-                        break;
-                    }
-
-                    let sleep_ms = if self.host.is_suspended() {
-                        60_000
-                    } else if self.download_directory_has_low_space() {
-                        out::warning(
-                            "GalleryDownloader: Download suspended; there is less than the minimum allowed space left on the storage device.",
-                        );
-                        300_000
-                    } else {
-                        match self.download_file(i).await {
-                            FileState::Successful => {
-                                successful += 1;
-                                1000
-                            }
-                            FileState::AlreadyDownloaded => {
-                                successful += 1;
-                                0
-                            }
-                            FileState::Failed => {
-                                total_failed += 1;
-                                5000
-                            }
-                        }
-                    };
-
-                    if sleep_ms > 0 {
-                        tokio::time::sleep(Duration::from_millis(sleep_ms)).await;
-                    }
-                }
-
+                let successful = self.download_pass(&mut total_failed).await;
                 if successful == filecount {
                     success = true;
                 }
@@ -195,6 +162,107 @@ impl<H: GalleryHost> GalleryDownloader<H> {
         }
 
         out::info("GalleryDownloader: Download thread finished.");
+    }
+
+    /// One pass over the files of the gallery, with up to `gallery_download_threads`
+    /// downloads at a time. Returns how many files are done; failures are added to
+    /// `total_failed`.
+    ///
+    /// Each download keeps its slot through the pause after it (1 s after a download,
+    /// 5 s after a failure, as the Java client pauses between files), so every slot
+    /// paces itself like the Java client's single download thread. The slots share one
+    /// bandwidth limiter, so `--disable_download_bwm` off still caps the total rate.
+    async fn download_pass(&mut self, total_failed: &mut usize) -> usize {
+        let threads = settings::gallery_download_threads();
+        let gid = self.meta.gid;
+        let mut successful = 0;
+        let mut running: JoinSet<(usize, GalleryFile, Result<FileState, String>)> = JoinSet::new();
+
+        for i in 0..self.meta.files.len() {
+            // wait for a free slot
+            while running.len() >= threads {
+                if let Some(r) = running.join_next().await {
+                    self.collect(r, &mut successful, total_failed);
+                }
+            }
+            if self.host.is_shutting_down() {
+                break;
+            }
+
+            if self.host.is_suspended() {
+                tokio::time::sleep(Duration::from_millis(60_000)).await;
+                continue;
+            }
+            if self.download_directory_has_low_space() {
+                out::warning(
+                    "GalleryDownloader: Download suspended; there is less than the minimum allowed space left on the storage device.",
+                );
+                tokio::time::sleep(Duration::from_millis(300_000)).await;
+                continue;
+            }
+
+            let Some(mut f) = self.meta.files[i].take() else {
+                // a page the file list left out
+                *total_failed += 1;
+                tokio::time::sleep(Duration::from_millis(5000)).await;
+                continue;
+            };
+            if f.complete {
+                self.meta.files[i] = Some(f);
+                successful += 1;
+                continue;
+            }
+
+            let host = Arc::clone(&self.host);
+            let limiter = self.limiter.clone();
+            running.spawn(async move {
+                let result = download_file(&*host, limiter, gid, &mut f).await;
+                let pause_ms = match result {
+                    Ok(FileState::Successful) => 1000,
+                    Ok(FileState::AlreadyDownloaded) => 0,
+                    Ok(FileState::Failed) | Err(_) => 5000,
+                };
+                if pause_ms > 0 {
+                    tokio::time::sleep(Duration::from_millis(pause_ms)).await;
+                }
+                (i, f, result)
+            });
+        }
+
+        // let the downloads already started finish
+        while let Some(r) = running.join_next().await {
+            self.collect(r, &mut successful, total_failed);
+        }
+        successful
+    }
+
+    /// Takes the result of one file's download back into the gallery state.
+    fn collect(
+        &mut self,
+        joined: Result<(usize, GalleryFile, Result<FileState, String>), JoinError>,
+        successful: &mut usize,
+        total_failed: &mut usize,
+    ) {
+        let (i, f, result) = match joined {
+            Ok(r) => r,
+            Err(e) => {
+                // the file is lost from this gallery's list, so the gallery will fail
+                out::warning(&format!("GalleryDownloader: Download task failed: {e}"));
+                *total_failed += 1;
+                return;
+            }
+        };
+        self.meta.files[i] = Some(f);
+        match result {
+            Ok(FileState::Successful | FileState::AlreadyDownloaded) => *successful += 1,
+            Ok(FileState::Failed) => *total_failed += 1,
+            Err(fail) => {
+                *total_failed += 1;
+                if !self.failures.contains(&fail) {
+                    self.failures.push(fail);
+                }
+            }
+        }
     }
 
     fn download_directory_has_low_space(&self) -> bool {
@@ -275,122 +343,125 @@ impl<H: GalleryHost> GalleryDownloader<H> {
             }
         }
     }
+}
 
-    async fn download_file(&mut self, index: usize) -> FileState {
-        let gid = self.meta.gid;
-        let Some(f) = self.meta.files[index].as_mut() else {
-            return FileState::Failed;
-        };
-        if f.complete {
-            return FileState::AlreadyDownloaded;
-        }
+/// Downloads one file of gallery `gid`, unless it is already there. A failed download
+/// gives `Err` with the entry to report to the server (`host-fileindex-xres`); a failure
+/// before any download started gives `Ok(FileState::Failed)`.
+async fn download_file<H: GalleryHost>(
+    host: &H,
+    limiter: Option<Arc<BandwidthMonitor>>,
+    gid: i32,
+    f: &mut GalleryFile,
+) -> Result<FileState, String> {
+    if f.complete {
+        return Ok(FileState::AlreadyDownloaded);
+    }
+    let mut validator = FileValidator::new();
 
-        if f.tofile.is_file() {
-            let mut verified = false;
-            if std::fs::metadata(&f.tofile).map(|m| m.len()).unwrap_or(0) > 0 {
-                match &f.expected_sha1 {
-                    // generated on demand for this download, so the hash is unknown
-                    None => verified = true,
-                    Some(h) => match self.validator.validate_file(&f.tofile, h) {
-                        Ok(true) => {
-                            verified = true;
-                            out::debug(&format!(
-                                "GalleryDownloader: Verified SHA-1 hash for {}: {h}",
-                                f.describe(gid)
-                            ));
-                        }
-                        Ok(false) => {}
-                        Err(_) => out::warning(&format!(
-                            "GalleryDownloader: Encountered error while validating {}",
-                            f.tofile.display()
-                        )),
-                    },
-                }
-            }
-            if verified {
-                f.complete = true;
-                return FileState::AlreadyDownloaded;
-            }
-            let _ = std::fs::remove_file(&f.tofile);
-        }
-
-        // if this client can serve the file itself, the link points to localhost and goes
-        // through the normal static range fetch
-        f.fileretry += 1;
-        let source = self
-            .host
-            .downloader_fetch_url(gid, f.page, f.fileindex, &f.xres, f.fileretry)
-            .await;
-
-        match source {
-            None => out::warning(&format!("Failed to fetch source URL for page={}", f.page)),
-            Some(s) if !s.starts_with("http://") && !s.starts_with("https://") => out::warning(
-                &format!("Invalid protocol for source URL for page={}", f.page),
-            ),
-            Some(source) => {
-                let mut dl = FileDownloader::to_file(
-                    &source,
-                    10_000,
-                    300_000,
-                    f.tofile.clone(),
-                    f.fileretry > 1,
-                );
-                dl.set_download_limiter(self.limiter.clone());
-                f.complete = dl.download_file().await;
-
-                if f.complete
-                    && let Some(h) = &f.expected_sha1
-                {
-                    if self.validator.validate_file(&f.tofile, h).unwrap_or(false) {
+    if f.tofile.is_file() {
+        let mut verified = false;
+        if std::fs::metadata(&f.tofile).map(|m| m.len()).unwrap_or(0) > 0 {
+            match &f.expected_sha1 {
+                // generated on demand for this download, so the hash is unknown
+                None => verified = true,
+                Some(h) => match validator.validate_file(&f.tofile, h) {
+                    Ok(true) => {
+                        verified = true;
                         out::debug(&format!(
                             "GalleryDownloader: Verified SHA-1 hash for {}: {h}",
                             f.describe(gid)
                         ));
-                    } else {
-                        f.complete = false;
-                        out::debug(&format!(
-                            "GalleryDownloader: Corrupted download for {}, forcing retry",
-                            f.describe(gid)
-                        ));
                     }
-                }
-
-                out::debug(&format!(
-                    "GalleryDownloader: Download of {} {} (attempt={})",
-                    f.describe(gid),
-                    if f.complete { "successful" } else { "FAILED" },
-                    f.fileretry
-                ));
-
-                if f.complete {
-                    stats::file_rcvd();
-                    out::info(&format!(
-                        "GalleryDownloader: Finished downloading gid={gid} page={}: {}.{}",
-                        f.page, f.filename, f.filetype
-                    ));
-                } else {
-                    let fail = format!(
-                        "{}-{}-{}",
-                        super::url_host(&source).split(':').next().unwrap_or(""),
-                        f.fileindex,
-                        f.xres
-                    );
-                    if !self.failures.contains(&fail) {
-                        self.failures.push(fail);
-                    }
-                }
+                    Ok(false) => {}
+                    Err(_) => out::warning(&format!(
+                        "GalleryDownloader: Encountered error while validating {}",
+                        f.tofile.display()
+                    )),
+                },
             }
         }
-
-        if !f.complete && f.tofile.is_file() {
-            let _ = std::fs::remove_file(&f.tofile);
+        if verified {
+            f.complete = true;
+            return Ok(FileState::AlreadyDownloaded);
         }
+        let _ = std::fs::remove_file(&f.tofile);
+    }
 
-        if f.complete {
-            FileState::Successful
-        } else {
-            FileState::Failed
+    // if this client can serve the file itself, the link points to localhost and goes
+    // through the normal static range fetch
+    f.fileretry += 1;
+    let source = host
+        .downloader_fetch_url(gid, f.page, f.fileindex, &f.xres, f.fileretry)
+        .await;
+
+    let mut failure = None;
+    match source {
+        None => out::warning(&format!("Failed to fetch source URL for page={}", f.page)),
+        Some(s) if !s.starts_with("http://") && !s.starts_with("https://") => out::warning(
+            &format!("Invalid protocol for source URL for page={}", f.page),
+        ),
+        Some(source) => {
+            let mut dl = FileDownloader::to_file(
+                &source,
+                10_000,
+                300_000,
+                f.tofile.clone(),
+                f.fileretry > 1,
+            );
+            dl.set_download_limiter(limiter);
+            f.complete = dl.download_file().await;
+
+            if f.complete
+                && let Some(h) = &f.expected_sha1
+            {
+                if validator.validate_file(&f.tofile, h).unwrap_or(false) {
+                    out::debug(&format!(
+                        "GalleryDownloader: Verified SHA-1 hash for {}: {h}",
+                        f.describe(gid)
+                    ));
+                } else {
+                    f.complete = false;
+                    out::debug(&format!(
+                        "GalleryDownloader: Corrupted download for {}, forcing retry",
+                        f.describe(gid)
+                    ));
+                }
+            }
+
+            out::debug(&format!(
+                "GalleryDownloader: Download of {} {} (attempt={})",
+                f.describe(gid),
+                if f.complete { "successful" } else { "FAILED" },
+                f.fileretry
+            ));
+
+            if f.complete {
+                stats::file_rcvd();
+                out::info(&format!(
+                    "GalleryDownloader: Finished downloading gid={gid} page={}: {}.{}",
+                    f.page, f.filename, f.filetype
+                ));
+            } else {
+                let fail = format!(
+                    "{}-{}-{}",
+                    super::url_host(&source).split(':').next().unwrap_or(""),
+                    f.fileindex,
+                    f.xres
+                );
+                failure = Some(fail);
+            }
         }
+    }
+
+    if !f.complete && f.tofile.is_file() {
+        let _ = std::fs::remove_file(&f.tofile);
+    }
+
+    match failure {
+        _ if f.complete => Ok(FileState::Successful),
+        Some(fail) => Err(fail),
+        None => Ok(FileState::Failed),
     }
 }
 
@@ -709,5 +780,175 @@ mod tests {
                 .starts_with("info")
         );
         assert!(host.reported.lock().unwrap().is_empty());
+    }
+
+    /// A server for a whole gallery that answers each connection on its own thread, so
+    /// downloads can overlap. It counts how many file requests are open at once.
+    struct GalleryServer {
+        base: String,
+        max_in_flight: Arc<std::sync::atomic::AtomicUsize>,
+        file_requests: Arc<std::sync::Mutex<Vec<i32>>>,
+    }
+
+    fn serve_gallery(meta: String, images: Vec<Vec<u8>>, fail_first: &[i32]) -> GalleryServer {
+        use std::io::{Read, Write};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+        let max_in_flight = Arc::new(AtomicUsize::new(0));
+        let file_requests = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let in_flight = Arc::new(AtomicUsize::new(0));
+        let images = Arc::new(images);
+        let fail_first = Arc::new(fail_first.to_vec());
+        let (max, reqs) = (Arc::clone(&max_in_flight), Arc::clone(&file_requests));
+
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut s) = stream else { break };
+                let (meta, images, fail_first) =
+                    (meta.clone(), Arc::clone(&images), Arc::clone(&fail_first));
+                let (in_flight, max, reqs) =
+                    (Arc::clone(&in_flight), Arc::clone(&max), Arc::clone(&reqs));
+                std::thread::spawn(move || {
+                    let mut buf = [0u8; 4096];
+                    let n = s.read(&mut buf).unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]).into_owned();
+                    let path = req.split(' ').nth(1).unwrap_or("").to_string();
+                    let (status, body): (&str, Vec<u8>) = if path == "/16/dl?add=" {
+                        ("200 OK", meta.into_bytes())
+                    } else if path.starts_with("/16/dl?") {
+                        ("200 OK", b"NO_PENDING_DOWNLOADS".to_vec())
+                    } else if let Some(page) = path.strip_prefix("/file/") {
+                        let page: i32 = page.parse().unwrap();
+                        let now = in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+                        max.fetch_max(now, Ordering::SeqCst);
+                        std::thread::sleep(Duration::from_millis(300));
+                        in_flight.fetch_sub(1, Ordering::SeqCst);
+                        let first = {
+                            let mut r = reqs.lock().unwrap();
+                            r.push(page);
+                            r.iter().filter(|&&p| p == page).count() == 1
+                        };
+                        if first && fail_first.contains(&page) {
+                            ("404 Not Found", Vec::new())
+                        } else {
+                            ("200 OK", images[(page - 1) as usize].clone())
+                        }
+                    } else {
+                        ("404 Not Found", Vec::new())
+                    };
+                    let mut r = format!(
+                        "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    )
+                    .into_bytes();
+                    r.extend_from_slice(&body);
+                    let _ = s.write_all(&r);
+                });
+            }
+        });
+        GalleryServer {
+            base,
+            max_in_flight,
+            file_requests,
+        }
+    }
+
+    /// The metadata of gallery 7 ("T") with one file per image, and the images.
+    fn gallery_meta(count: usize) -> (String, Vec<Vec<u8>>) {
+        let images: Vec<Vec<u8>> = (1..=count)
+            .map(|p| format!("image {p}").into_bytes())
+            .collect();
+        let list = images
+            .iter()
+            .enumerate()
+            .map(|(i, img)| {
+                let hash = tools::binary_to_hex(&<Sha1 as sha1::Digest>::digest(img));
+                format!("{} {} org {hash} jpg {:03}", i + 1, 100 + i, i + 1)
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        let dlhash = tools::sha1_hex(&format!("abcdefghij0123456789\n{list}"));
+        let meta = format!(
+            "GID 7\nFILECOUNT {count}\nMINXRES org\nDLHASH {dlhash}\nTITLE T\nFILELIST\n{list}\nINFORMATION\ninfo"
+        );
+        (meta, images)
+    }
+
+    async fn run_gallery(
+        threads: &str,
+        count: usize,
+        fail_first: &[i32],
+    ) -> (GalleryServer, Vec<String>, tempfile::TempDir) {
+        crate::settings::set_client_login_for_test(1, "abcdefghij0123456789");
+        crate::settings::update_setting("skip_free_space_check", "true");
+        crate::settings::update_setting("disable_download_bwm", "true");
+        assert!(crate::settings::update_setting(
+            "gallery_download_threads",
+            threads
+        ));
+
+        let (meta, images) = gallery_meta(count);
+        let server = serve_gallery(meta, images.clone(), fail_first);
+        let dir = tempfile::tempdir().unwrap();
+        let host = Arc::new(MockGallery {
+            base: server.base.clone(),
+            reported: Default::default(),
+        });
+        GalleryDownloader::with_download_dir(Arc::clone(&host), dir.path().to_path_buf())
+            .run()
+            .await;
+
+        let gdir = dir.path().join("T [7]");
+        for (i, img) in images.iter().enumerate() {
+            assert_eq!(
+                &std::fs::read(gdir.join(format!("{:03}.jpg", i + 1))).unwrap(),
+                img
+            );
+        }
+        assert!(
+            std::fs::read_to_string(gdir.join("galleryinfo.txt"))
+                .unwrap()
+                .starts_with("info")
+        );
+        let reported = host.reported.lock().unwrap().clone();
+        (server, reported, dir)
+    }
+
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)] // settings are global; tests take turns
+    async fn downloads_files_concurrently_and_retries_failures() {
+        let _g = crate::settings::test_lock();
+        let (server, reported, _dir) = run_gallery("3", 6, &[2]).await;
+
+        assert_eq!(
+            server
+                .max_in_flight
+                .load(std::sync::atomic::Ordering::SeqCst),
+            3
+        );
+        let mut reqs = server.file_requests.lock().unwrap().clone();
+        reqs.sort();
+        // page 2 failed once and was fetched again on the second pass
+        assert_eq!(reqs, vec![1, 2, 2, 3, 4, 5, 6]);
+        // ... and the failure was reported when the gallery was marked done
+        assert_eq!(reported, vec!["127.0.0.1-101-org".to_string()]);
+    }
+
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)] // settings are global; tests take turns
+    async fn one_thread_downloads_one_file_at_a_time() {
+        let _g = crate::settings::test_lock();
+        let (server, reported, _dir) = run_gallery("1", 3, &[]).await;
+
+        assert_eq!(
+            server
+                .max_in_flight
+                .load(std::sync::atomic::Ordering::SeqCst),
+            1
+        );
+        assert_eq!(*server.file_requests.lock().unwrap(), vec![1, 2, 3]);
+        assert!(reported.is_empty());
     }
 }
