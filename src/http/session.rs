@@ -9,9 +9,9 @@ use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
 use tokio_rustls::TlsAcceptor;
 
-use super::response::HttpResponse;
+use super::response::{HttpResponse, SEND_CHUNK};
 use super::{HttpHost, Inner};
-use crate::settings::{self, CLIENT_VERSION, TCP_PACKET_SIZE};
+use crate::settings::{self, CLIENT_VERSION};
 use crate::{out, stats};
 
 const READ_TIMEOUT: Duration = Duration::from_secs(10);
@@ -256,7 +256,7 @@ async fn run<H: HttpHost>(
 
         let start = Instant::now();
         let mut written = 0;
-        let mut buf = [0u8; TCP_PACKET_SIZE];
+        let mut buf = vec![0u8; SEND_CHUNK];
 
         while written < content_length {
             info.last_packet_send.store(now_millis(), Ordering::Relaxed);
