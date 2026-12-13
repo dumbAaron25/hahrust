@@ -18,6 +18,72 @@ use crate::server::{
 use crate::settings::{self, CLIENT_RPC_PROTOCOL};
 use crate::{out, stats};
 
+/// Waits for one of the signals that make the JVM run its shutdown hooks: SIGINT, SIGTERM
+/// and SIGHUP on Unix; Ctrl+C, Ctrl+Break, closing the console, logoff and system shutdown
+/// on Windows. Returns the signal's name. If a handler cannot be installed, that signal is
+/// left with its default action.
+pub async fn shutdown_signal() -> &'static str {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+
+        async fn wait(kind: SignalKind, name: &'static str) -> &'static str {
+            match signal(kind) {
+                Ok(mut s) => {
+                    s.recv().await;
+                    name
+                }
+                Err(e) => {
+                    out::warning(&format!("Could not install a {name} handler: {e}"));
+                    std::future::pending().await
+                }
+            }
+        }
+
+        tokio::select! {
+            n = wait(SignalKind::interrupt(), "SIGINT") => n,
+            n = wait(SignalKind::terminate(), "SIGTERM") => n,
+            n = wait(SignalKind::hangup(), "SIGHUP") => n,
+        }
+    }
+
+    #[cfg(windows)]
+    {
+        use tokio::signal::windows;
+
+        macro_rules! wait {
+            ($f:path, $name:literal) => {
+                async {
+                    match $f() {
+                        Ok(mut s) => {
+                            s.recv().await;
+                            $name
+                        }
+                        Err(e) => {
+                            out::warning(&format!("Could not install a {} handler: {e}", $name));
+                            std::future::pending().await
+                        }
+                    }
+                }
+            };
+        }
+
+        tokio::select! {
+            n = wait!(windows::ctrl_c, "Ctrl+C") => n,
+            n = wait!(windows::ctrl_break, "Ctrl+Break") => n,
+            n = wait!(windows::ctrl_close, "console close") => n,
+            n = wait!(windows::ctrl_logoff, "logoff") => n,
+            n = wait!(windows::ctrl_shutdown, "system shutdown") => n,
+        }
+    }
+
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+        "Ctrl+C"
+    }
+}
+
 /// The global settings, with the stats hooks the server handler calls.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct ClientContext;
@@ -172,12 +238,12 @@ impl Client {
             }
         });
 
-        // Ctrl+C plays the part of the Java shutdown hook
+        // the signals that run the Java shutdown hook trigger a clean shutdown
         let me = Arc::clone(self);
         tokio::spawn(async move {
-            if tokio::signal::ctrl_c().await.is_ok() {
-                me.shutdown().await;
-            }
+            let signal = shutdown_signal().await;
+            out::info(&format!("Received {signal}"));
+            me.shutdown().await;
         });
 
         if let Err(ServerError::Fatal(e)) = self.server.load_client_settings_from_server().await {
